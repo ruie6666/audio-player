@@ -344,8 +344,11 @@ const CACHE_NAME = 'tt-audio-v1';
 const CACHE_MAX_TRACKS = 3;
 const CACHE_MAX_BYTES = 120 * 1024 * 1024;
 
+const cacheBusy = {};
 function cacheOK() {
-  return (typeof caches !== 'undefined') && location.protocol === 'https:';
+  if (typeof caches === 'undefined' || !window.isSecureContext) return false;
+  const h = location.hostname;
+  return location.protocol === 'https:' || h === 'localhost' || h === '127.0.0.1';
 }
 async function cacheGetBlob(url) {
   if (!cacheOK() || !url || url.indexOf('blob:') === 0) return null;
@@ -377,15 +380,25 @@ async function cacheTrim() {
 }
 async function cacheSave(url) {
   if (!cacheOK() || !url || url.indexOf('blob:') === 0) return false;
+  if (cacheBusy[url]) return false;
+  cacheBusy[url] = true;
+  let ctrl = null, timer = null;
   try {
     const c = await caches.open(CACHE_NAME);
     if (await c.match(url)) return true;
-    const res = await fetch(url, { cache: 'force-cache' });
+    if (typeof AbortController !== 'undefined') ctrl = new AbortController();
+    if (ctrl) timer = setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, 240000);
+    const res = await fetch(url, ctrl ? { cache: 'force-cache', signal: ctrl.signal } : { cache: 'force-cache' });
     if (!res.ok || res.status !== 200) return false;
     await c.put(url, res.clone());
     await cacheTrim();
     return true;
-  } catch (e) { return false; }
+  } catch (e) {
+    return false;
+  } finally {
+    if (timer) clearTimeout(timer);
+    cacheBusy[url] = false;
+  }
 }
 /* 列表加载后：已缓存过的音频准备成本地地址，点播放秒开、不再走网络 */
 async function primeCacheHints() {
