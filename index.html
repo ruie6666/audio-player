@@ -231,9 +231,9 @@ function resolveUrl(u) {
   if (u.indexOf('./') === 0) return CONFIG.assetBase + u.slice(2);
   return u;
 }
-const DEFAULT_LIST = [
-  {"name": "11月上半室内音频", "url": "./11月上半室内音频_压缩.mp3"}
-];
+/* 总部连不上时的兜底：优先用上次成功同步的列表（存在本机），不再写死某个文件 */
+const LIST_CACHE_KEY = 'tt_list_cache';
+const DEFAULT_LIST = [];
 let playlist=[],currentIndex=-1,isPlaying=false,playMode='loop';
 let audio=new Audio();audio.volume=0.8;audio.preload='auto';let isAdmin=false;let loadedUrl=null;
 const $=id=>document.getElementById(id);
@@ -246,6 +246,10 @@ const volumeSlider=$('volumeSlider'), countBadge=$('countBadge'), audioList=$('a
 async function loadRemoteList() {
   $('loadingState').style.display = 'block';
   $('updateTime').textContent = '正在连接总部...';
+  /* 换列表前释放上一批本地地址，正在播的那一个要留着 */
+  playlist.forEach(it => {
+    if (it.blobUrl && it.blobUrl !== loadedUrl) { try { URL.revokeObjectURL(it.blobUrl); } catch (e) {} }
+  });
   try {
     const res = await fetch(CONFIG.remoteJsUrl + '?t=' + Date.now());
     if (!res.ok) throw new Error('HTTP ' + res.status);
@@ -255,6 +259,7 @@ async function loadRemoteList() {
       id: Date.now()+Math.random(), name: item.name, url: resolveUrl(item.url),
       remote: true, duration: 0, file: null
     }));
+    try { localStorage.setItem(LIST_CACHE_KEY, JSON.stringify(list)); } catch (e) {}
     playlist.forEach(item => {
       const a = new Audio(); a.src = item.url;
       a.onloadedmetadata = () => { item.duration = a.duration; renderList(); };
@@ -262,24 +267,12 @@ async function loadRemoteList() {
     $('updateTime').textContent = '总部在线 · 更新于 ' + new Date().toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'});
     renderList();
     preloadFirst();
+    primeCacheHints();
   } catch(e) {
     useDefaultList();
   }
 }
 $('refreshBtn').addEventListener('click', () => { showToast('正在刷新...'); loadRemoteList(); });
-function useDefaultList() {
-  playlist = DEFAULT_LIST.map(item => ({
-    id: Date.now()+Math.random(), name: item.name, url: item.url,
-    remote: true, duration: 0, file: null
-  }));
-  playlist.forEach(item => {
-    const a = new Audio(); a.src = item.url;
-    a.onloadedmetadata = () => { item.duration = a.duration; renderList(); };
-  });
-  $('updateTime').textContent = '本地模式（点击刷新重试连接总部）';
-  renderList();
-  preloadFirst();
-}
 /* 进页面先把第一首挂上去开始缓冲，点播放时不用等太久 */
 function preloadFirst() {
   if (!playlist.length || loadedUrl) return;
@@ -335,7 +328,7 @@ function renderList() {
           : '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>')+
       '</button>'+
       '<div class="audio-info"><div class="audio-name">'+escapeHtml(item.name)+'</div>'+
-      '<div class="audio-meta">'+formatTime(item.duration)+(item.file?' · '+formatSize(item.file.size):'')+'</div></div>'+
+      '<div class="audio-meta">'+formatTime(item.duration)+(item.file?' · '+formatSize(item.file.size):'')+(item.cached?' · 已存本机':'')+'</div></div>'+
       '<div class="audio-actions">'+
         '<button class="download-btn" data-download="'+idx+'" title="下载"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg></button>'+
         (item.remote?'':'<button class="delete-btn" data-delete="'+idx+'" title="删除"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg></button>')+
@@ -346,13 +339,83 @@ function renderList() {
   audioList.querySelectorAll('[data-download]').forEach(b => b.addEventListener('click', () => downloadTrack(+b.dataset.download)));
   audioList.querySelectorAll('[data-delete]').forEach(b => b.addEventListener('click', () => deleteTrack(+b.dataset.delete)));
 }
+/* ==== 本地完整缓存：一首歌播完一次，就把整首存进本机，之后不再走网络 ==== */
+const CACHE_NAME = 'tt-audio-v1';
+const CACHE_MAX_TRACKS = 3;
+const CACHE_MAX_BYTES = 120 * 1024 * 1024;
+
+function cacheOK() {
+  return (typeof caches !== 'undefined') && location.protocol === 'https:';
+}
+async function cacheGetBlob(url) {
+  if (!cacheOK() || !url || url.indexOf('blob:') === 0) return null;
+  try {
+    const c = await caches.open(CACHE_NAME);
+    const r = await c.match(url);
+    if (!r) return null;
+    return await r.blob();
+  } catch (e) { return null; }
+}
+async function cacheTrim() {
+  try {
+    const c = await caches.open(CACHE_NAME);
+    const reqs = await c.keys();
+    const infos = [];
+    for (const req of reqs) {
+      const r = await c.match(req);
+      let size = 0;
+      if (r) { try { size = (await r.clone().blob()).size; } catch (e) {} }
+      infos.push({ req: req, size: size });
+    }
+    let total = infos.reduce((s, i) => s + i.size, 0);
+    while (infos.length > CACHE_MAX_TRACKS || (total > CACHE_MAX_BYTES && infos.length > 1)) {
+      const k = infos.shift();
+      await c.delete(k.req);
+      total -= k.size;
+    }
+  } catch (e) {}
+}
+async function cacheSave(url) {
+  if (!cacheOK() || !url || url.indexOf('blob:') === 0) return false;
+  try {
+    const c = await caches.open(CACHE_NAME);
+    if (await c.match(url)) return true;
+    const res = await fetch(url, { cache: 'force-cache' });
+    if (!res.ok || res.status !== 200) return false;
+    await c.put(url, res.clone());
+    await cacheTrim();
+    return true;
+  } catch (e) { return false; }
+}
+/* 列表加载后：已缓存过的音频准备成本地地址，点播放秒开、不再走网络 */
+async function primeCacheHints() {
+  for (let i = 0; i < playlist.length; i++) {
+    const item = playlist[i];
+    if (!item || item.blobUrl || !item.remote) continue;
+    const blob = await cacheGetBlob(item.url);
+    if (!blob || item.blobUrl) continue;
+    try { item.blobUrl = URL.createObjectURL(blob); item.cached = true; renderList(); } catch (e) {}
+  }
+}
+/* 播完一首，就把整首存到本机 */
+async function cacheCurrent() {
+  const item = playlist[currentIndex];
+  if (!item || !item.remote || item.blobUrl) return;
+  const ok = await cacheSave(item.url);
+  if (!ok) return;
+  const blob = await cacheGetBlob(item.url);
+  if (!blob || item.blobUrl) return;
+  try { item.blobUrl = URL.createObjectURL(blob); item.cached = true; renderList(); } catch (e) {}
+}
+
 function playAt(idx) {
   if (idx<0||idx>=playlist.length) return;
   const item = playlist[idx];
   currentIndex = idx;
-  if (loadedUrl !== item.url) {
-    loadedUrl = item.url;
-    audio.src = item.url;
+  const src = item.blobUrl || item.url;
+  if (loadedUrl !== src) {
+    loadedUrl = src;
+    audio.src = src;
     try { audio.load(); } catch (e) {}
   }
   const pr = audio.play();
@@ -375,6 +438,7 @@ modeBtn.addEventListener('click', () => {
   syncMedia();
 });
 function handleEnded() {
+  cacheCurrent();
   if (playMode==='single'){audio.currentTime=0;audio.play();}
   else if(playMode==='shuffle'){if(playlist.length>1){let i;do{i=Math.floor(Math.random()*playlist.length);}while(i===currentIndex);playAt(i);}else{audio.currentTime=0;audio.play();}}
   else{let i=currentIndex+1;if(i>=playlist.length)i=0;playAt(i);}
@@ -533,16 +597,28 @@ function formatTime(sec){if(!sec||isNaN(sec))return'0:00';const m=Math.floor(sec
 function formatSize(b){if(b<1024)return b+' B';if(b<1048576)return(b/1024).toFixed(1)+' KB';return(b/1048576).toFixed(1)+' MB';}
 function escapeHtml(s){const d=document.createElement('div');d.textContent=s;return d.innerHTML;}
 function useDefaultList() {
-  playlist = DEFAULT_LIST.map(item => ({
-    id: Date.now()+Math.random(), name: item.name, url: item.url,
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem(LIST_CACHE_KEY) || 'null'); } catch (e) {}
+  const src = (Array.isArray(saved) && saved.length) ? saved : DEFAULT_LIST;
+  if (!src.length) {
+    playlist = [];
+    $('updateTime').textContent = '未连接总部 · 点右上角刷新重试';
+    renderList();
+    showToast('网络异常，请检查网络后点刷新');
+    return;
+  }
+  playlist = src.map(item => ({
+    id: Date.now()+Math.random(), name: item.name, url: resolveUrl(item.url),
     remote: true, duration: 0, file: null
   }));
   playlist.forEach(item => {
     const a = new Audio(); a.src = item.url;
     a.onloadedmetadata = () => { item.duration = a.duration; renderList(); };
   });
-  $('updateTime').textContent = '本地模式（点击刷新重试连接总部）';
+  $('updateTime').textContent = '离线模式 · 显示上次同步的列表（点刷新重连总部）';
   renderList();
+  preloadFirst();
+  primeCacheHints();
 }
 loadRemoteList();
 </script>
